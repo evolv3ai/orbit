@@ -4,18 +4,21 @@ import { drawerAreaOf, drawerSections, tasksHref } from './drawerAreas'
 
 // the shape of Shell.tsx's WORKSPACE_NAV, ACCOUNT_NAV and ADMIN_NAV (Shell.tsx itself loads react-native)
 const areas = {
-  workspace: [{ href: '/settings' }, { href: '/settings/members' }, { href: '/settings/emoji' }, { href: '/settings/file-storage' }, { href: '/settings/workspace-agentic' }, { href: '/settings/export' }, { href: '/settings/danger-zone' }],
+  workspace: [{ href: '/settings' }, { href: '/settings/members' }, { href: '/settings/emoji' }, { href: '/settings/file-storage' }, { href: '/settings/api' }, { href: '/settings/export' }, { href: '/settings/danger-zone' }],
   account: [{ href: '/settings/profile' }, { href: '/settings/appearance' }, { href: '/settings/notifications' }, { href: '/settings/agentic' }],
   admin: [{ href: '/settings/admin' }, { href: '/settings/admin/users' }, { href: '/settings/admin/audit' }, { href: '/settings/admin/storage' }],
 }
 
 describe('drawerAreaOf', () => {
   test('maps settings routes to their area', () => {
+    expect(drawerAreaOf('/mail', areas)).toBe('mail')
+    expect(drawerAreaOf('/mail/t1', areas)).toBe('mail')
+    expect(drawerAreaOf('/settings/mail/me', areas)).toBe('workspace')
     expect(drawerAreaOf('/settings', areas)).toBe('workspace')
     expect(drawerAreaOf('/settings/members', areas)).toBe('workspace')
     expect(drawerAreaOf('/settings/profile', areas)).toBe('account')
     expect(drawerAreaOf('/settings/appearance', areas)).toBe('account')
-    expect(drawerAreaOf('/settings/workspace-agentic', areas)).toBe('workspace')
+    expect(drawerAreaOf('/settings/api', areas)).toBe('workspace')
     expect(drawerAreaOf('/settings/agentic', areas)).toBe('account')
     expect(drawerAreaOf('/settings/admin', areas)).toBe('admin')
     expect(drawerAreaOf('/settings/admin/jobs', areas)).toBe('admin')
@@ -45,7 +48,7 @@ describe('drawerSections', () => {
     expect(drawerSections('workspace', areas.workspace)).toEqual([
       { label: 'Workspace', items: [{ href: '/settings' }, { href: '/settings/members' }] },
       { label: 'Chat', items: [{ href: '/settings/emoji' }] },
-      { label: 'Integrations', items: [{ href: '/settings/file-storage' }, { href: '/settings/workspace-agentic' }] },
+      { label: 'Integrations', items: [{ href: '/settings/file-storage' }, { href: '/settings/api' }] },
       { label: 'Advanced', items: [{ href: '/settings/export' }, { href: '/settings/danger-zone' }] },
     ])
     expect(drawerSections('admin', areas.admin)).toEqual([

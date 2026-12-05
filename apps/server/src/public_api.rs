@@ -22,6 +22,7 @@ use crate::export::names::{ascii_file_name, rfc5987};
 use crate::repositories::api_tokens::{
     ApiTokenError, ApiTokenPrincipal, ApiTokenRepository, ApiTokenScope,
 };
+use crate::repositories::chat::ChatRepository;
 use crate::repositories::page_versions::PageVersionSummary;
 use crate::repositories::pages::PageSummary;
 use crate::repositories::pages::{PageError, PageRepository};
@@ -47,6 +48,7 @@ pub struct PublicApiState {
     tokens: Arc<ApiTokenRepository>,
     api: TokenApi,
     exports: Option<WorkspaceExportService>,
+    webhooks: Option<crate::webhooks::routes::WebhookState>,
 }
 
 impl PublicApiState {
@@ -61,6 +63,7 @@ impl PublicApiState {
             tokens,
             api: TokenApi::new(tasks).with_web_origin(web_origin),
             exports: None,
+            webhooks: None,
         }
     }
 
@@ -70,9 +73,29 @@ impl PublicApiState {
         self
     }
 
+    /// The web app's webhook management, for `webhooks:manage` tokens.
+    #[must_use]
+    pub fn with_webhooks(mut self, webhooks: crate::webhooks::routes::WebhookState) -> Self {
+        self.webhooks = Some(webhooks);
+        self
+    }
+
     #[must_use]
     pub fn with_pages(mut self, pages: Arc<PageRepository>) -> Self {
         self.api = self.api.with_pages(pages);
+        self
+    }
+
+    #[must_use]
+    pub fn with_chat(mut self, chat: Arc<ChatRepository>) -> Self {
+        self.api = self.api.with_chat(chat);
+        self
+    }
+
+    /// File storage for task attachments and doc files.
+    #[must_use]
+    pub fn with_uploads(mut self, uploads: orbit_platform::UploadService) -> Self {
+        self.api = self.api.with_uploads(uploads);
         self
     }
 }
@@ -91,7 +114,7 @@ pub fn router(state: PublicApiState) -> Router {
         )
         .route(
             "/projects/{project_id}/statuses/{status_id}",
-            patch(setup::update_status),
+            patch(setup::update_status).delete(plan::delete_status),
         )
         .route(
             "/projects/{project_id}/labels",
@@ -99,11 +122,26 @@ pub fn router(state: PublicApiState) -> Router {
         )
         .route(
             "/projects/{project_id}/labels/{label_id}",
-            patch(setup::update_label),
+            patch(setup::update_label).delete(plan::delete_label),
         )
-        .route("/projects/{project_id}/milestones", get(milestones))
-        .route("/projects/{project_id}/cycles", get(cycles))
+        .route(
+            "/projects/{project_id}/milestones",
+            get(milestones).post(plan::create_milestone),
+        )
+        .route(
+            "/projects/{project_id}/milestones/{milestone_id}",
+            patch(plan::update_milestone).delete(plan::delete_milestone),
+        )
+        .route(
+            "/projects/{project_id}/cycles",
+            get(cycles).post(plan::create_cycle),
+        )
+        .route(
+            "/projects/{project_id}/cycles/{cycle_id}",
+            patch(plan::update_cycle).delete(plan::delete_cycle),
+        )
         .route("/members", get(members))
+        .route("/teamspaces", get(context::teamspaces))
         .route(
             "/tasks",
             get(list_tasks)
@@ -114,10 +152,31 @@ pub fn router(state: PublicApiState) -> Router {
             "/tasks/{task}",
             get(get_task).patch(update_task).delete(delete_task),
         )
+        // Static segments win over `{task}`: identifiers are `KEY-N`, never `trash`.
+        .route("/tasks/trash", get(trash::task_trash))
+        .route("/tasks/trash/{task}", get(trash::trashed_task))
+        .route("/tasks/{task}/restore", post(trash::restore_task))
         .route(
             "/tasks/{task}/comments",
-            get(comments).post(create_comment).route_layer(idempotent),
+            get(comments)
+                .post(create_comment)
+                .route_layer(idempotent.clone()),
         )
+        .route(
+            "/tasks/{task}/comments/{comment_id}",
+            patch(comments::update_comment).delete(comments::delete_comment),
+        )
+        .route(
+            "/tasks/{task}/time-entries",
+            get(time_entries::time_entries)
+                .post(time_entries::log_time)
+                .route_layer(idempotent),
+        )
+        .route(
+            "/time-entries/{entry_id}",
+            patch(time_entries::update_time_entry).delete(time_entries::delete_time_entry),
+        )
+        .route("/tasks/{task}/activity", get(context::task_activity))
         .route(
             "/tasks/{task}/relations",
             get(relations::relations).post(relations::create_relation),
@@ -127,6 +186,12 @@ pub fn router(state: PublicApiState) -> Router {
             delete(relations::delete_relation),
         )
         .route("/docs", get(docs).post(create_doc))
+        .route("/docs/trash", get(trash::doc_trash))
+        .route("/docs/{page_id}/restore", post(trash::restore_doc))
+        .route(
+            "/docs/{page_id}/comments",
+            get(comments::doc_comments).post(comments::create_doc_comment),
+        )
         .route(
             "/docs/{page_id}",
             get(doc).patch(update_doc).delete(delete_doc),
@@ -171,7 +236,23 @@ pub fn router(state: PublicApiState) -> Router {
         .route(
             "/docs/{page_id}/database/links/{link_id}",
             delete(database_views::delete_link),
-        );
+        )
+        .route("/chat/conversations", get(chat::conversations))
+        .route(
+            "/chat/conversations/{conversation_id}/messages",
+            get(chat::messages),
+        )
+        .route("/chat/threads/{message_id}", get(chat::thread))
+        .route("/chat/search", get(chat::search))
+        .merge(mail::routes(&state))
+        .merge(projects::routes())
+        .merge(doc_actions::routes())
+        .merge(database_actions::routes())
+        .merge(notifications::routes())
+        .merge(views::routes())
+        .merge(fields::routes())
+        .merge(webhooks::routes(state.webhooks.clone()))
+        .merge(files::routes(&state));
     // Exports belong to the token's only workspace, which the token already names.
     let routes = Router::new()
         .route("/me", get(me))
@@ -399,10 +480,23 @@ impl Responder {
                 "Workspace action forbidden",
                 "A tasks:import token writes only while its creator is a workspace owner or admin.",
             ),
+            TokenApiError::Conflict(detail) => {
+                self.problem(StatusCode::CONFLICT, "conflict", "Conflict", detail)
+            }
+            TokenApiError::Forbidden(detail) => self.problem(
+                StatusCode::FORBIDDEN,
+                "workspace_action_forbidden",
+                "Workspace action forbidden",
+                detail,
+            ),
+            TokenApiError::TooLarge { code, detail } => {
+                self.problem(StatusCode::PAYLOAD_TOO_LARGE, code, "Upload too large", detail)
+            }
             TokenApiError::Internal(_) => Problem::internal(&self.request_id, &self.instance),
             TokenApiError::Task(error) => self.task_problem(error),
             TokenApiError::Page(error) => self.page_problem(error),
             TokenApiError::Database(error) => self.database_problem(error),
+            TokenApiError::Mail(error) => mail::mail_problem(self, &error),
         };
         with_cause(problem_response(problem), cause)
     }
@@ -415,6 +509,14 @@ impl Responder {
                     &self.request_id,
                     &self.instance,
                     [(field, "The value is invalid for this workspace or project.")],
+                );
+            }
+            TaskError::Refused(detail) => {
+                return self.problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Invalid request",
+                    detail,
                 );
             }
             // `current` is a full task record with relations; it can name unapproved projects.
@@ -916,6 +1018,10 @@ struct TasksQuery {
     parent_task_id: Option<String>,
     /// Text in the title or description, or a task identifier; up to 500 characters.
     q: Option<String>,
+    /// Only tasks that match this saved view (from `GET /views`): its filter, its "show
+    /// completed" option, and, without `sort` and `order`, its order. Personal tokens only.
+    #[param(value_type = Option<String>)]
+    view_id: Option<Id>,
     /// The `next_cursor` of the previous page. Keep the other parameters the same.
     cursor: Option<String>,
     /// 1 to 100; 50 when unset.
@@ -997,6 +1103,12 @@ fn default_priority() -> String {
 struct UpdateTaskBody {
     /// The `version` that you read: an opaque number below 2^53. Compare it for equality only.
     expected_version: u64,
+    /// Moves the task to another approved project. `status_id`, if sent, must be a status of
+    /// that project; without it the task takes the status with the same name and category, else
+    /// one of the same category. Labels and the milestone move to the ones with the same name,
+    /// and the cycle is cleared.
+    #[schema(value_type = Option<String>)]
+    project_id: Option<Id>,
     /// 1 to 500 characters.
     title: Option<String>,
     /// Markdown, up to 50,000 bytes.
@@ -1075,6 +1187,12 @@ struct CommentBody {
     /// A comment of the same task: the new comment is its reply.
     #[schema(value_type = Option<String>)]
     parent_id: Option<Id>,
+    /// Members to notify of the comment (user IDs from `GET /members`, no duplicates). Members
+    /// who cannot see the task are skipped. Write `@Display Name` in `body` to show the mention.
+    /// Refused for service accounts and `tasks:import` tokens, which notify nobody.
+    #[serde(default)]
+    #[schema(value_type = Vec<String>)]
+    mentioned_user_ids: Vec<Id>,
     /// `tasks:import`: the source tool's ID, unique in the workspace. A second create with the
     /// same ID answers `200` with the comment that the first one made. Up to 200 characters.
     external_id: Option<String>,
@@ -1156,13 +1274,16 @@ struct MoveDocBody {
     private: Option<bool>,
     /// Index among the new siblings, from 0. Omitted, or past the last sibling, puts the doc
     /// last. A doc that enters a database always goes last.
-    position: Option<u64>,
+    position: Option<u64>,    /// `true` checks the move and returns the doc as it would be, with `dropped_values`, but
+    /// changes nothing. `version` stays the current one.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
-struct DeleteDocQuery {
+struct ExpectedVersionQuery {
     /// The `version` that you read: an opaque number below 2^53. Compare it for equality only.
     expected_version: u64,
 }
@@ -1210,11 +1331,26 @@ macro_rules! path_id {
     };
 }
 
+pub(crate) mod chat;
+pub(crate) mod comments;
+pub(crate) mod context;
+pub(crate) mod database_actions;
 pub(crate) mod database_views;
 pub(crate) mod databases;
+pub(crate) mod doc_actions;
+pub(crate) mod fields;
+pub(crate) mod files;
 mod idempotency;
+pub(crate) mod mail;
+pub(crate) mod notifications;
+pub(crate) mod plan;
+pub(crate) mod projects;
 pub(crate) mod relations;
 pub(crate) mod setup;
+pub(crate) mod time_entries;
+pub(crate) mod trash;
+pub(crate) mod views;
+pub(crate) mod webhooks;
 
 #[utoipa::path(
     get,
@@ -1458,6 +1594,8 @@ async fn list_tasks(
             Err(_) => return ctx.invalid("assignee_id must be a user ID or `none`."),
         },
     };
+    // Without `sort` and `order`, a view keeps its own order.
+    let default_order = query.sort.is_none() && query.order.is_none();
     let sort = match query.sort.as_deref() {
         None | Some("created_at") => TaskSort::CreatedAt,
         Some("updated_at") => TaskSort::UpdatedAt,
@@ -1523,7 +1661,8 @@ async fn list_tasks(
             parent_task_id: api
                 .optional_task_id(query.parent_task_id.as_deref())
                 .await?,
-            sort: Some((sort, order)),
+            view_id: query.view_id,
+            sort: (!default_order).then_some((sort, order)),
             cursor: query.cursor,
             limit: query.limit,
         })
@@ -1645,6 +1784,7 @@ async fn update_task(
             .authorize(&ctx.principal, ApiTokenScope::TasksWrite, &ctx.request_id)
             .await?;
         let patch = TaskPatch {
+            project_id: body.project_id,
             title: body.title,
             description: body.description,
             status_id: body.status_id,
@@ -1840,7 +1980,7 @@ async fn update_doc(
     tag = "public-api",
     summary = "Move a doc and its sub-docs to the trash",
     description = "Moves the doc and its live sub-docs to the trash, where people can restore them. Deleting forever is not available through the API.",
-    params(("workspace_id" = String, Path, description = "The token's workspace, from `GET /me`."), ("page_id" = String, Path), DeleteDocQuery),
+    params(("workspace_id" = String, Path, description = "The token's workspace, from `GET /me`."), ("page_id" = String, Path), ExpectedVersionQuery),
     responses((status = 204, description = "The doc is in the trash")),
     security(("bearerAuth" = []))
 )]
@@ -1848,7 +1988,7 @@ async fn delete_doc(
     State(s): State<PublicApiState>,
     ctx: Ctx,
     Path((_workspace, page)): Path<(String, String)>,
-    query: Result<Query<DeleteDocQuery>, QueryRejection>,
+    query: Result<Query<ExpectedVersionQuery>, QueryRejection>,
 ) -> Response {
     let page = path_id!(ctx, page);
     let query = input!(ctx, ApiTokenScope::DocsWrite, query);
@@ -1895,6 +2035,7 @@ async fn move_doc(
             teamspace_id: body.teamspace_id,
             private: body.private,
             position: body.position,
+            dry_run: body.dry_run,
         };
         api.move_doc(page, body.expected_version, target).await
     }
@@ -2042,6 +2183,7 @@ async fn create_comment(
         let comment = NewComment {
             body: body.body,
             parent_id: body.parent_id,
+            mentioned_user_ids: body.mentioned_user_ids,
             import,
         };
         api.create_comment(&task, comment).await

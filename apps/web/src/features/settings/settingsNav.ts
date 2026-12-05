@@ -1,5 +1,5 @@
 import { useContext, type ComponentType } from 'react'
-import { ArchiveBox, Flag, UserBlock, Brush, Card, Chart, ClipboardText, CloudConnection, Cpu, SecurityUser, Driver, Key, Keyboard, Link2, Lock, Login, Notification as Bell, Setting2 as Settings, ShieldTick as ShieldCheck, SmileCircle, Sms as Mail, Sticker, Danger as TriangleAlert, DocumentDownload, DocumentText, Import, User, People as Users, Global, Routing, DirectInbox, Tag, SmsTracking, Send2, ShieldCross, UserTag } from 'reicon-react'
+import { ArchiveBox, Flag, UserBlock, Brush, Card, Chart, ClipboardText, CloudConnection, Cpu, SecurityUser, Driver, Key, Keyboard, Link2, Lock, Login, Notification as Bell, Setting2 as Settings, ShieldTick as ShieldCheck, SmileCircle, Sms as Mail, Sticker, Danger as TriangleAlert, DocumentDownload, DocumentText, Import, User, People as Users, Global, Routing, DirectInbox, Tag, SmsTracking, Send2, ShieldCross, UserTag, TaskSquare, Monitor } from 'reicon-react'
 import type { Permission } from '@orbit/api/generated/types.gen'
 import { RobotIcon } from '@/components/common/icons/RobotIcon'
 import { WorkspaceContext } from '@/features/workspaces/workspaceContext'
@@ -49,6 +49,10 @@ const AREAS: Record<SettingsAreaName, SettingsArea> = {
         ],
       },
       {
+        label: 'Tasks',
+        items: [{ to: '/settings/task-fields', label: 'Task fields', icon: TaskSquare }],
+      },
+      {
         label: 'Chat',
         items: [
           { to: '/settings/emoji', label: 'Emoji', icon: SmileCircle, permission: 'chat.manage' },
@@ -67,7 +71,7 @@ const AREAS: Record<SettingsAreaName, SettingsArea> = {
           { to: '/settings/mail/suppressions', label: 'Suppressions', icon: ShieldCross, permission: 'mail.manage', mail: true },
           { to: '/settings/mail/failed', label: 'Failed messages', icon: SmsTracking, permission: 'mail.manage', mail: true },
           // every member's own: signatures, undo send, snippets, vacation reply
-          { to: '/settings/mail/me', label: 'My mail', icon: Mail, mail: true },
+          { to: '/settings/mail/me', label: 'Mail preferences', icon: Mail, mail: true },
         ],
       },
       {
@@ -75,10 +79,10 @@ const AREAS: Record<SettingsAreaName, SettingsArea> = {
         items: [
           { to: '/settings/file-storage', label: 'File storage', icon: CloudConnection },
           { to: '/settings/github', label: 'GitHub', icon: Link2 },
-          { to: '/settings/agentic', label: 'Agentic', icon: RobotIcon },
-          // every member but a guest may create a personal export token there
-          { to: '/settings/api-tokens', label: 'API tokens', icon: Key, permission: 'workspace.export_personal' },
+          // MCP setup, API tokens (every member but a guest may create a personal export token) and connected apps
+          { to: '/settings/api', label: 'API & MCP', icon: Key },
           { to: '/settings/webhooks', label: 'Webhooks', icon: Global, permission: 'integrations.manage' },
+          { to: '/settings/custom-pages', label: 'Custom pages', icon: Monitor, permission: 'workspace.update' },
         ],
       },
       {
@@ -132,11 +136,19 @@ const AREAS: Record<SettingsAreaName, SettingsArea> = {
         label: 'Instance',
         items: [
           { to: '/admin', label: 'General', icon: Settings, end: true },
+          { to: '/admin/alerts', label: 'Alerts', icon: TriangleAlert },
           { to: '/admin/users', label: 'Users', icon: Users },
-          { to: '/admin/email', label: 'Email', icon: Mail },
-          { to: '/admin/mail', label: 'Mail', icon: DirectInbox },
           { to: '/admin/sign-in-providers', label: 'Sign-in providers', icon: Login },
           { to: '/admin/limits', label: 'Limits', icon: Chart },
+        ],
+      },
+      {
+        // the Mail app's server settings, and the SMTP server of Orbit's own messages
+        label: 'Mail',
+        items: [
+          { to: '/admin/mail/server', label: 'Server', icon: DirectInbox },
+          { to: '/admin/mail/providers', label: 'Providers', icon: Routing },
+          { to: '/admin/email', label: 'System email', icon: Mail },
         ],
       },
       {
@@ -165,6 +177,21 @@ const AREAS: Record<SettingsAreaName, SettingsArea> = {
 export const phonePath = (item: SettingsNavItem) => (item.end ? `${item.to}/general` : item.to)
 
 const under = (pathname: string, root: string) => pathname === root || pathname.startsWith(`${root}/`)
+
+/** Admin → Limits has its own sidebar menu: one page for each kind of limit. */
+export const ADMIN_LIMITS_ITEMS: SettingsNavItem[] = [
+  { to: '/admin/limits/workspaces', label: 'Workspaces', icon: Users },
+  { to: '/admin/limits/email', label: 'Email', icon: Mail, mail: true },
+]
+
+/** The path opens a page of Admin → Limits. */
+export const isAdminLimitsPath = (pathname: string) => under(pathname, '/admin/limits')
+
+/** The Limits pages this server has: Email only while Mail is on. */
+export function useAdminLimitsItems(): SettingsNavItem[] {
+  const mail = useMailEnabled()
+  return ADMIN_LIMITS_ITEMS.filter((item) => !item.mail || mail)
+}
 
 /** The settings area a route belongs to; the sidebar shows that area's links instead of the app links. */
 export function settingsAreaOf(pathname: string): SettingsAreaName | null {

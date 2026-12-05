@@ -3,6 +3,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiClient } from '@/api/client'
 import {
   addMailboxAlias,
+  addMailSuppression,
+  cancelMailCertificateOrder,
+  clearMailDnsProvider,
+  setMailDnsProvider,
+  setMailHostname,
+  startMailCertificate,
+  verifyMailCertificate,
   addMailboxMember,
   cancelMailOutbound,
   createMailDraft,
@@ -29,6 +36,7 @@ import {
   deleteMailDomain,
   deleteMailLabel,
   removeMailboxAddress,
+  updateMailboxAddress,
   removeMailboxMember,
   retryMailReceipt,
   setMailAdmin,
@@ -80,9 +88,12 @@ import type {
   CreatePersonalMailboxesBody,
   MailboxAliasBody,
   MailboxStatus,
+  MailCertificate,
+  MailCertificateMethod,
   MailSenderPrefBody,
   MailThreadSummary,
   SetMailAdminBody,
+  SetMailDnsProviderBody,
   UpdateMailLabelBody,
   UpdateMailProviderBody,
   CreateMailSendRouteBody,
@@ -206,7 +217,11 @@ export function useCreateDomain() {
           })
         ).data,
       ),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: mailKeys.domains(workspaceId) }),
+    onSuccess: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: mailKeys.domains(workspaceId) }),
+        queryClient.invalidateQueries({ queryKey: mailKeys.sendPolicy(workspaceId) }),
+      ]),
   })
 }
 
@@ -227,7 +242,11 @@ export function useDeleteDomain() {
     mutationFn: async (domainId: string) => {
       await deleteMailDomain({ client: apiClient, path: { workspace_id: workspaceId, domain_id: domainId }, throwOnError: true })
     },
-    onSettled: () => queryClient.invalidateQueries({ queryKey: mailKeys.domains(workspaceId) }),
+    onSettled: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: mailKeys.domains(workspaceId) }),
+        queryClient.invalidateQueries({ queryKey: mailKeys.sendPolicy(workspaceId) }),
+      ]),
   })
 }
 
@@ -301,6 +320,8 @@ const mailboxKeys = (workspaceId: string) => [
   mailKeys.me(workspaceId),
   mailKeys.counts(workspaceId),
   mailKeys.domains(workspaceId),
+  // the From picker shows the mailbox and address sender names
+  mailKeys.fromAddresses(workspaceId).slice(0, 3),
 ]
 
 function useMailboxWrite<Variables, Result>(
@@ -406,6 +427,23 @@ export function useRemoveMailboxAddress() {
   )
 }
 
+/** Sets the sender name of one address; `null` goes back to the mailbox name. */
+export function useUpdateMailboxAddress() {
+  return useMailboxWrite(
+    async (workspaceId, { mailboxId, addressId, senderName }: { mailboxId: string; addressId: string; senderName: string | null }) =>
+      required(
+        (
+          await updateMailboxAddress({
+            client: apiClient,
+            path: { workspace_id: workspaceId, mailbox_id: mailboxId, address_id: addressId },
+            body: { sender_name: senderName },
+            throwOnError: true,
+          })
+        ).data,
+      ),
+  )
+}
+
 /** Creates the personal mailboxes, with the addresses the admin edited in `overrides`. */
 export function useBulkPersonal() {
   return useMailboxWrite(async (workspaceId, body: CreatePersonalMailboxesBody) =>
@@ -476,6 +514,56 @@ export function useSetAdminMail() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.authOptions })
     },
   })
+}
+
+/** Requests, verifies or cancels the listener's certificate. Each answers with the new state; the health card reloads. */
+function useCertificateMutation<T>(request: (input: T) => Promise<MailCertificate | undefined>) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (input: T) => required(await request(input)),
+    onSuccess: (certificate) => {
+      queryClient.setQueryData(queryKeys.adminMailCertificate, certificate)
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminMail, exact: true })
+    },
+  })
+}
+
+/** `http` validates and issues in the request (up to about a minute); `dns` answers with the TXT record to add. */
+export function useStartMailCertificate() {
+  return useCertificateMutation(async (method: MailCertificateMethod) =>
+    (await startMailCertificate({ client: apiClient, body: { method }, throwOnError: true })).data)
+}
+
+export function useVerifyMailCertificate() {
+  return useCertificateMutation(async () => (await verifyMailCertificate({ client: apiClient, throwOnError: true })).data)
+}
+
+export function useCancelMailCertificateOrder() {
+  return useCertificateMutation(async () => (await cancelMailCertificateOrder({ client: apiClient, throwOnError: true })).data)
+}
+
+/** The server checks the token on the zone before it stores it. */
+export function useSetMailDnsProvider() {
+  return useCertificateMutation(async (body: SetMailDnsProviderBody) =>
+    (await setMailDnsProvider({ client: apiClient, body, throwOnError: true })).data)
+}
+
+/** `null` removes the name. The domains' MX target and the providers' listener summary change with it. */
+export function useSetMailHostname() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (hostname: string | null) =>
+      required((await setMailHostname({ client: apiClient, body: { hostname }, throwOnError: true })).data),
+    onSuccess: (certificate) => {
+      queryClient.setQueryData(queryKeys.adminMailCertificate, certificate)
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminMail, exact: true })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminMailProviders })
+    },
+  })
+}
+
+export function useClearMailDnsProvider() {
+  return useCertificateMutation(async () => (await clearMailDnsProvider({ client: apiClient, throwOnError: true })).data)
 }
 
 // Providers (instance: root user; workspace: owners and admins)
@@ -963,6 +1051,8 @@ export function useSetDomainSendRoute() {
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: mailKeys.domains(workspaceId) })
       void queryClient.invalidateQueries({ queryKey: mailKeys.sendRoutes(workspaceId) })
+      // the Sending page shows limits only while a domain sends through a shared route
+      void queryClient.invalidateQueries({ queryKey: mailKeys.sendPolicy(workspaceId) })
       // the From picker says whether an address can send
       void queryClient.invalidateQueries({ queryKey: mailKeys.fromAddresses(workspaceId).slice(0, 3) })
     },
@@ -978,6 +1068,17 @@ export function useRotateDkim() {
       required((await rotateMailDomainDkim({ client: apiClient, path: { workspace_id: workspaceId, domain_id: domainId }, throwOnError: true })).data),
     onSuccess: (domain) => queryClient.setQueryData(mailKeys.domain(workspaceId, domain.id), domain),
     onSettled: () => queryClient.invalidateQueries({ queryKey: mailKeys.domains(workspaceId), exact: true }),
+  })
+}
+
+/** Puts an address on the suppression list by hand: Orbit no longer sends to it. */
+export function useAddSuppression() {
+  const queryClient = useQueryClient()
+  const workspaceId = useWorkspaceId()
+  return useMutation({
+    mutationFn: async (body: { address: string; detail?: string }) =>
+      (await addMailSuppression({ client: apiClient, path: { workspace_id: workspaceId }, body, throwOnError: true })).data,
+    onSettled: () => queryClient.invalidateQueries({ queryKey: mailKeys.suppressions(workspaceId) }),
   })
 }
 

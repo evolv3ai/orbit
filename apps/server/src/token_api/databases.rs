@@ -79,7 +79,7 @@ pub struct LinkedDatabase {
 }
 
 impl Authorized<'_> {
-    fn databases(&self, scope: ApiTokenScope) -> Result<DatabaseRepository> {
+    pub(super) fn databases(&self, scope: ApiTokenScope) -> Result<DatabaseRepository> {
         self.content(scope, &self.api.pages)?;
         Ok(DatabaseRepository::new(self.api.tasks.database().clone()))
     }
@@ -424,6 +424,20 @@ impl Authorized<'_> {
         Ok(databases
             .agent_views(p.workspace_id, database_id, p.actor_id, link)
             .await?)
+    }
+
+    /// One view of a database, or of its linked view block `link`.
+    pub async fn database_view(
+        &self,
+        database_id: Id,
+        view_id: Id,
+        link: Option<Id>,
+    ) -> Result<AgentViewDetail> {
+        self.database_views(database_id, link)
+            .await?
+            .into_iter()
+            .find(|view| view.id == view_id)
+            .ok_or_else(|| DatabaseError::ViewNotFound.into())
     }
 
     pub async fn create_database_view(

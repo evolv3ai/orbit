@@ -11,7 +11,7 @@ use orbit_platform::{CspOfficeOrigin, HttpPlatformLayer, OriginPolicy};
 use tower::ServiceExt;
 
 /// The policy of a server without the integration (and without a bootstrap script hash).
-const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src blob: https://www.youtube-nocookie.com https://player.vimeo.com; media-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' https://github.com";
+const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src 'self' blob: https://www.youtube-nocookie.com https://player.vimeo.com; media-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' https://github.com";
 
 fn app(layer: HttpPlatformLayer) -> Router {
     let reached = || async { StatusCode::NO_CONTENT };
@@ -128,8 +128,8 @@ async fn the_policy_names_the_document_server_only_while_the_integration_is_on()
                 "script-src 'self' https://office.example.com;"
             )
             .replace(
-                "frame-src blob:",
-                "frame-src https://office.example.com blob:"
+                "frame-src 'self' blob:",
+                "frame-src 'self' https://office.example.com blob:"
             )
     );
 
@@ -152,7 +152,7 @@ async fn the_document_server_joins_the_bootstrap_script_hash() {
         "{csp}"
     );
     assert!(
-        csp.contains("; frame-src http://127.0.0.1:8085 blob: "),
+        csp.contains("; frame-src 'self' http://127.0.0.1:8085 blob: "),
         "{csp}"
     );
 }

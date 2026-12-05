@@ -1948,6 +1948,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -2187,6 +2189,29 @@ checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "block-padding",
  "generic-array",
+]
+
+[[package]]
+name = "instant-acme"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f05ad37c421b962354c358d347d4a6130151df9407978372d3ad7f0c8f71a64"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen",
+ "ring",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
@@ -2823,7 +2848,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "orbit-domain"
-version = "0.4.1"
+version = "0.5.1"
 dependencies = [
  "orbit-platform",
  "serde",
@@ -2832,7 +2857,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-mail"
-version = "0.4.1"
+version = "0.5.1"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
@@ -2859,7 +2884,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-platform"
-version = "0.4.1"
+version = "0.5.1"
 dependencies = [
  "argon2",
  "async-compression",
@@ -2899,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-server"
-version = "0.4.1"
+version = "0.5.1"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -2914,6 +2939,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "include_dir",
+ "instant-acme",
  "jiff",
  "lettre",
  "mime_guess",
@@ -2932,6 +2958,7 @@ dependencies = [
  "rmcp",
  "rustls-pki-types",
  "schemars 1.2.2",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4424,6 +4451,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4433,6 +4461,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]

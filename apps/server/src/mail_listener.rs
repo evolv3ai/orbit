@@ -23,6 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::mail_hostname::MailHostname;
 use crate::mail_intake::{InboundMessage, IntakeError, MailIntake, Recipient, Source};
 use crate::repositories::mail::{MailRepository, RecipientLookup};
 
@@ -58,6 +59,7 @@ const TOO_MANY_CONNECTIONS: Reply = Reply {
 pub struct MailListenerStatus {
     running: AtomicBool,
     bridge_peers: AtomicU64,
+    loopback_peers: AtomicU64,
     last_peer_ip: Mutex<Option<IpAddr>>,
     local_addr: Mutex<Option<SocketAddr>>,
     tls: Option<Arc<TlsAcceptorHandle>>,
@@ -81,13 +83,20 @@ impl MailListenerStatus {
     /// The loaded certificate (the last good one after a failed reload).
     #[must_use]
     pub fn cert(&self) -> Option<CertInfo> {
-        self.tls.as_ref().map(|tls| tls.info())
+        self.tls.as_ref().and_then(|tls| tls.info())
     }
 
     /// Connections that came from a Docker bridge gateway (the client address was lost).
     #[must_use]
     pub fn bridge_peers(&self) -> u64 {
         self.bridge_peers.load(Ordering::SeqCst)
+    }
+
+    /// Connections from a loopback address that came without a PROXY v2 header (production only):
+    /// a proxy on this host hides the client address.
+    #[must_use]
+    pub fn loopback_peers(&self) -> u64 {
+        self.loopback_peers.load(Ordering::SeqCst)
     }
 
     /// The client address of the last connection (after PROXY v2).
@@ -107,11 +116,25 @@ impl MailListenerStatus {
         self.running.store(address.is_some(), Ordering::SeqCst);
     }
 
-    /// Records a client; returns whether it is the first bridge peer (worth a warning).
-    fn record_peer(&self, ip: IpAddr, bridge: bool) -> bool {
+    /// Records a client; returns whether it is the first hidden peer of its kind (worth a warning).
+    fn record_peer(&self, ip: IpAddr, hidden: Option<HiddenPeer>) -> bool {
         *lock(&self.last_peer_ip) = Some(ip);
-        bridge && self.bridge_peers.fetch_add(1, Ordering::SeqCst) == 0
+        let counter = match hidden {
+            Some(HiddenPeer::Bridge) => &self.bridge_peers,
+            Some(HiddenPeer::Loopback) => &self.loopback_peers,
+            None => return false,
+        };
+        counter.fetch_add(1, Ordering::SeqCst) == 0
     }
+}
+
+/// Why a peer address is not the real client address.
+#[derive(Clone, Copy)]
+enum HiddenPeer {
+    /// A Docker bridge gateway (docker-proxy).
+    Bridge,
+    /// A loopback address without PROXY v2: a proxy on this host.
+    Loopback,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -122,47 +145,55 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// `App::serve`.
 pub struct MailListener {
     config: MailConfig,
-    hostname: String,
+    hostname: MailHostname,
     intake: MailIntake,
     repo: Arc<MailRepository>,
     /// Direct mode only: relay mode trusts the relay's results.
     auth: Option<Authenticator>,
-    tls: Option<Arc<TlsAcceptorHandle>>,
+    /// Empty until a certificate is loaded: then the listener offers no `STARTTLS`.
+    tls: Arc<TlsAcceptorHandle>,
+    /// The certificate comes from `ORBIT_MAIL_TLS_CERT` / `ORBIT_MAIL_TLS_KEY`, which a watcher polls. Otherwise
+    /// the certificate from Admin → Mail is swapped into [`Self::tls_handle`].
+    tls_files: bool,
     limiter: ConnLimiter,
     limits: SessionLimits,
     /// Docker gateways besides `172.17.0.1` (this host's default routes).
     gateways: Vec<IpAddr>,
+    /// Counts loopback peers without PROXY v2 as hidden. Off in development, where clients on
+    /// this host are normal.
+    warn_loopback: bool,
     status: Arc<MailListenerStatus>,
 }
 
 impl MailListener {
-    /// Loads the certificate (when configured) and, in direct mode, the system or configured DNS
-    /// resolver. `config` must be valid and enabled.
+    /// Loads the certificate files (when configured) and, in direct mode, the system or configured DNS
+    /// resolver. `config` must be valid and enabled. `warn_loopback`: off in development.
     pub fn new(
         config: MailConfig,
+        hostname: MailHostname,
         intake: MailIntake,
         repo: Arc<MailRepository>,
+        warn_loopback: bool,
     ) -> Result<Self, String> {
-        let hostname = config
-            .hostname
-            .clone()
-            .ok_or("ORBIT_MAIL_HOSTNAME is required")?;
-        let tls = match (&config.tls_cert, &config.tls_key) {
-            (Some(cert), Some(key)) => Some(Arc::new(
+        let (tls, tls_files) = match (&config.tls_cert, &config.tls_key) {
+            (Some(cert), Some(key)) => (
                 TlsAcceptorHandle::load(cert, key).map_err(|error| error.to_string())?,
-            )),
-            _ => None,
+                true,
+            ),
+            _ => (TlsAcceptorHandle::empty(), false),
         };
         if config.mode == MailMode::Direct
-            && let Some(tls) = &tls
-            && !tls.info().covers(&hostname)
+            && let Some(info) = tls.info()
+            && let Some(name) = hostname.get()
+            && !info.covers(&name)
         {
             tracing::warn!(
-                hostname,
-                names = ?tls.info().names,
-                "the mail TLS certificate does not cover ORBIT_MAIL_HOSTNAME"
+                hostname = name,
+                names = ?info.names,
+                "the mail TLS certificate does not cover the mail host name"
             );
         }
+        let tls = Arc::new(tls);
         let auth = match config.mode {
             MailMode::Relay => None,
             MailMode::Direct => Some(
@@ -177,16 +208,18 @@ impl MailListener {
             max_message_bytes: config.max_message_bytes,
             ..SessionLimits::default()
         };
-        let status = Arc::new(MailListenerStatus::new(tls.clone()));
+        let status = Arc::new(MailListenerStatus::new(Some(Arc::clone(&tls))));
         Ok(Self {
             hostname,
             intake,
             repo,
             auth,
             tls,
+            tls_files,
             limiter: ConnLimiter::default(),
             limits,
             gateways: default_gateways(),
+            warn_loopback,
             status,
             config,
         })
@@ -195,6 +228,12 @@ impl MailListener {
     #[must_use]
     pub fn status(&self) -> Arc<MailListenerStatus> {
         Arc::clone(&self.status)
+    }
+
+    /// The handle to load the certificate from Admin → Mail into; `None` when the certificate files win.
+    #[must_use]
+    pub fn tls_handle(&self) -> Option<Arc<TlsAcceptorHandle>> {
+        (!self.tls_files).then(|| Arc::clone(&self.tls))
     }
 
     /// Replaces the direct mode checker (tests use fixed DNS answers).
@@ -221,9 +260,8 @@ impl MailListener {
         let this = Arc::new(self);
         let sessions = TaskTracker::new();
         let watcher = this
-            .tls
-            .as_ref()
-            .map(|tls| Arc::clone(tls).spawn_watcher(CERT_POLL, cancel.clone()));
+            .tls_files
+            .then(|| Arc::clone(&this.tls).spawn_watcher(CERT_POLL, cancel.clone()));
         this.status.set_running(Some(address));
         tracing::info!(%address, mode = ?this.config.mode, "mail listener started");
         loop {
@@ -267,12 +305,12 @@ impl MailListener {
     ) {
         let _ = stream.set_nodelay(true);
         let mut ip = peer.ip().to_canonical();
-        if self
+        let from_proxy = self
             .config
             .proxy_cidrs
             .iter()
-            .any(|cidr| cidr.contains(&ip))
-        {
+            .any(|cidr| cidr.contains(&ip));
+        if from_proxy {
             match read_proxy_v2(&mut stream, PROXY_TIMEOUT).await {
                 Ok(Some(client)) => ip = client.ip().to_canonical(),
                 Ok(None) => {}
@@ -282,15 +320,26 @@ impl MailListener {
                 }
             }
         }
-        if self
-            .status
-            .record_peer(ip, is_docker_bridge(ip, &self.gateways))
-        {
-            tracing::warn!(
-                %ip,
-                "mail client connected from a Docker bridge gateway: client addresses are lost; \
-                 use network_mode: host or userland-proxy: false"
-            );
+        let hidden = if is_docker_bridge(ip, &self.gateways) {
+            Some(HiddenPeer::Bridge)
+        } else if self.warn_loopback && !from_proxy && ip.is_loopback() {
+            Some(HiddenPeer::Loopback)
+        } else {
+            None
+        };
+        if self.status.record_peer(ip, hidden) {
+            match hidden {
+                Some(HiddenPeer::Bridge) => tracing::warn!(
+                    %ip,
+                    "mail client connected from a Docker bridge gateway: client addresses are lost; \
+                     turn on IPv6 on the Docker network or use network_mode: host"
+                ),
+                _ => tracing::warn!(
+                    %ip,
+                    "mail client connected from a loopback address without PROXY v2: a proxy on this \
+                     host hides client addresses; send PROXY v2 and set ORBIT_MAIL_PROXY_CIDRS"
+                ),
+            }
         }
         if self.config.mode == MailMode::Relay
             && !self
@@ -311,31 +360,29 @@ impl MailListener {
             helo: None,
             tls: None,
         };
-        let result = match &self.tls {
-            Some(tls) => {
-                run_session(
-                    stream,
-                    ctx,
-                    self,
-                    &self.limits,
-                    &self.hostname,
-                    Some(&**tls),
-                    cancel,
-                )
-                .await
-            }
-            None => {
-                run_session(
-                    stream,
-                    ctx,
-                    self,
-                    &self.limits,
-                    &self.hostname,
-                    None::<&NoTls>,
-                    cancel,
-                )
-                .await
-            }
+        let hostname = self.hostname.greeting();
+        let result = if self.tls.is_loaded() {
+            run_session(
+                stream,
+                ctx,
+                self,
+                &self.limits,
+                &hostname,
+                Some(&*self.tls),
+                cancel,
+            )
+            .await
+        } else {
+            run_session(
+                stream,
+                ctx,
+                self,
+                &self.limits,
+                &hostname,
+                None::<&NoTls>,
+                cancel,
+            )
+            .await
         };
         if let Err(error) = result {
             tracing::debug!(%ip, %error, "mail session ended with an error");
@@ -343,13 +390,12 @@ impl MailListener {
     }
 
     /// RFC 5321 §4.5.1: bare `postmaster` must be accepted. It means the postmaster of the mail
-    /// host: `postmaster@<ORBIT_MAIL_HOSTNAME>`, else `postmaster@<its parent domain>`.
+    /// host: `postmaster@<mail host name>`, else `postmaster@<its parent domain>`.
     async fn postmaster(&self, now: TimestampMillis) -> Result<RecipientLookup, String> {
-        let mut lookup = self
-            .lookup(&format!("postmaster@{}", self.hostname), now)
-            .await?;
+        let hostname = self.hostname.greeting();
+        let mut lookup = self.lookup(&format!("postmaster@{hostname}"), now).await?;
         if matches!(lookup, RecipientLookup::NotLocal)
-            && let Some((_, parent)) = self.hostname.split_once('.')
+            && let Some((_, parent)) = hostname.split_once('.')
             && parent.contains('.')
         {
             lookup = self.lookup(&format!("postmaster@{parent}"), now).await?;
@@ -436,7 +482,8 @@ impl SessionHandler for MailListener {
     }
 
     async fn data(&self, ctx: &SessionContext, envelope: &Envelope, raw: Vec<u8>) -> DataDecision {
-        let raw = strip_auth_results(&raw, &self.hostname);
+        let hostname = self.hostname.greeting();
+        let raw = strip_auth_results(&raw, &hostname);
         let Some(auth) = self.authenticate(ctx, envelope, &raw).await else {
             return DataDecision::Reject(Reply::DNS_TEMPORARY);
         };
@@ -450,7 +497,7 @@ impl SessionHandler for MailListener {
             return DataDecision::Reject(Reply::STORAGE_TEMPORARY);
         };
 
-        let mut message = trace_headers(&self.hostname, ctx, &auth).into_bytes();
+        let mut message = trace_headers(&hostname, ctx, &auth).into_bytes();
         let trace_len = message.len();
         message.extend_from_slice(&raw);
         let inbound = InboundMessage {
